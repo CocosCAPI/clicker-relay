@@ -13,7 +13,7 @@ const ATTACK_COOLDOWN_MS = 30000;
 const SHIELD_COOLDOWN_MS = 1000;
 const TRAVEL_MS = 500;           // flight time of the sword (must match TRAVEL in combat.gd)
 const SHIELD_ACTIVE_MS = 600;    // how long a raised shield protects (must match SHIELD_TIME in combat.gd)
-const GRACE_MS = 150;            // covers lag: a shield that arrives slightly after the hit still counts
+const GRACE_MS = 450;            // late window: the sword lands on screen this long after TRAVEL_MS (must match GRACE in combat.gd)
 const DAMAGE = 500;  // neurons the victim loses per hit. Their score can go below zero.
 
 const BELTS = ["white", "yellow", "orange", "green", "blue", "purple", "brown", "red", "black"];
@@ -132,6 +132,7 @@ function doAttack(room, attacker) {
   room.timers.push(setTimeout(() => {
     if (!room.running) return;
     const s = foe.shieldAt || 0;
+    console.log(`hit check: shield offset = ${s ? s - hitAt : "never raised"} ms (window: -${SHIELD_ACTIVE_MS} to +${GRACE_MS})`);
     // The shield protects from the moment it is raised until SHIELD_ACTIVE_MS later.
     const blocked = s > 0 && s >= hitAt - SHIELD_ACTIVE_MS && s <= hitAt + GRACE_MS;
     if (blocked && foe.isBot) foe.lastParryAt = Date.now();
