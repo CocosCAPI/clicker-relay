@@ -11,8 +11,8 @@ const BASE_PER_CLICK = 12;   // must match "Neurons Per Click" in the scene
 // ---------- combat settings ----------
 const ATTACK_COOLDOWN_MS = 30000;
 const SHIELD_COOLDOWN_MS = 1000;
-const TRAVEL_MS = 800;           // flight time of the sword (must match TRAVEL in combat.gd)
-const PERFECT_BEFORE_MS = 400;   // a shield counts if raised up to this long before the hit...
+const TRAVEL_MS = 500;           // flight time of the sword (must match TRAVEL in combat.gd)
+const PERFECT_BEFORE_MS = 350;   // a shield counts if raised up to this long before the hit...
 const GRACE_MS = 150;            // ...or up to this long after it (covers lag)
 const DAMAGE = 500;
 // Which score gets the +500 when a hit lands.
@@ -24,17 +24,35 @@ const HIT_TARGET = "attacker";
 const BELTS = ["white", "yellow", "orange", "green", "blue", "purple", "brown", "red", "black"];
 
 // Bot levels, keyed by the selector's item ID. tier null = copy the player's tier.
+const BOT_LEVELS = {
+  0: { tier: 1 },     // Easy   (yellow)
+  1: { tier: 3 },     // Normal (green)
+  2: { tier: 8 },     // Hard   (black)
+  3: { tier: null },  // Current level (your belt)
+};
+
+// Everything about a bot gets harder with every belt (0 = white ... 8 = black).
 //   cps    clicks per second
-//   block  chance to parry an incoming sword with good timing
+//   block  chance it tries to parry your sword (never above 80%, so every bot can be hit)
+//   spread timing error of its parry in ms (smaller = more precise, so fewer misses)
+//   react  its fastest reaction time in ms
 //   aggro  chance per second to attack once its sword is ready
 //   wobble how much its click speed drifts up and down (human-like)
-//   pause  chance per click to rest for a moment (human-like)
-const BOT_LEVELS = {
-  0: { tier: 1,    cps: 4, block: 0.15, aggro: 0.03, wobble: 0.10, pause: 0.01 },  // Easy   (yellow)
-  1: { tier: 3,    cps: 6, block: 0.40, aggro: 0.08, wobble: 0.15, pause: 0.02 },  // Normal (green)
-  2: { tier: 8,    cps: 8, block: 0.85, aggro: 0.25, wobble: 0.30, pause: 0.04 },  // Hard   (black, almost human)
-  3: { tier: null, cps: 6, block: 0.50, aggro: 0.10, wobble: 0.15, pause: 0.02 },  // Current level (your belt)
-};
+//   pause  chance per click to rest for a moment (less often on higher belts)
+function botStats(tier) {
+  const f = tier / 8;
+  return {
+    tier,
+    skill: f,
+    cps: 3.5 + 4.5 * f,
+    block: 0.10 + 0.70 * f,
+    spread: 60 + 350 * (1 - f),
+    react: 380 - 150 * f,
+    aggro: 0.02 + 0.28 * f,
+    wobble: 0.10 + 0.15 * f,
+    pause: 0.04 - 0.03 * f,
+  };
+}
 
 // ---------- HTTP (just a health check) ----------
 
@@ -120,6 +138,7 @@ function doAttack(room, attacker) {
     if (!room.running) return;
     const s = foe.shieldAt || 0;
     const blocked = s >= hitAt - PERFECT_BEFORE_MS && s <= hitAt + GRACE_MS;
+    if (blocked && foe.isBot) foe.lastParryAt = Date.now();
     if (!blocked) {
       const attackerKey = room.host === attacker ? "host" : "guest";
       const victimKey = attackerKey === "host" ? "guest" : "host";
@@ -153,7 +172,7 @@ function botCombatTick(room) {
   const now = Date.now();
   if (now >= bot.attackReadyAt) {
     let chance = bot.aggro * 0.5; // this runs every 500 ms
-    if (now < human.shieldReadyAt) chance *= 2;
+    if (now < human.shieldReadyAt) chance *= 1 + 2 * bot.skill;
     if (Math.random() < chance) doAttack(room, bot);
   }
   room.botCombatTimer = setTimeout(() => botCombatTick(room), 500);
@@ -161,11 +180,17 @@ function botCombatTick(room) {
 
 // The bot sees your sword coming and tries to raise its shield.
 function botReact(room, bot, hitAt) {
+  const now = Date.now();
   let when = null;
-  if (Math.random() < bot.block) {
-    when = hitAt - (60 + Math.random() * 300);      // good timing: parries
-  } else if (Math.random() < 0.5) {
-    when = hitAt - (650 + Math.random() * 500);     // too early: a wasted shield
+  let chance = bot.block;
+  if (now - (bot.lastParryAt || 0) < 8000) chance *= 0.5;   // it just parried, so it is less likely to again
+  if (Math.random() < chance) {
+    // It aims for the middle of the parry window, but its timing is never perfect.
+    // Lower belts have a bigger timing error, so they miss the window more often.
+    const noise = (Math.random() + Math.random() - 1) * bot.spread;
+    when = Math.max(hitAt - 150 + noise, now + bot.react);
+  } else if (Math.random() < 0.4) {
+    when = now + 40 + Math.random() * 80;                   // panics and shields way too early
   }
   if (when === null) return;
   room.timers.push(setTimeout(() => {
@@ -249,10 +274,8 @@ wss.on("connection", (ws) => {
         const level = BOT_LEVELS[Number(msg.difficulty)] || BOT_LEVELS[3];
         const tier = level.tier ?? ws.tier;
         // readyState 0 makes send() ignore the bot, so it never receives anything
-        const bot = { isBot: true, readyState: 0, belt: BELTS[tier], tier,
-                      cps: level.cps, block: level.block, aggro: level.aggro,
-                      wobble: level.wobble, pause: level.pause,
-                      phase: Math.random() * 6.28 };
+        const bot = { isBot: true, readyState: 0, belt: BELTS[tier],
+                      ...botStats(tier), phase: Math.random() * 6.28 };
         resetCombat(bot);
 
         let code;
