@@ -20,6 +20,7 @@ const DAMAGE = 500;  // neurons the victim loses per sword hit. Their score can 
 const PUNCH_COOLDOWN_MS = 10000;  // must match PUNCH_COOLDOWN in combat.gd (10 s)
 const PUNCH_BASE_DAMAGE = 200;    // white belt
 const PUNCH_PER_BELT = 100;       // extra damage for every belt (black belt = 200 + 8 * 100 = 1000)
+const BOT_PUNCH_RATE = 1.0;       // how often bots punch compared to how often they swing the sword (1 = same, 0.5 = half as often, 0 = never)
 const PUNCH_SPEED_PER_BELT = 0.15; // the punch is 15% faster with every belt (black = 2.2x). Must match combat.gd
 
 const BELTS = ["white", "yellow", "orange", "green", "blue", "purple", "brown", "red", "black"];
@@ -196,16 +197,24 @@ function botTick(room) {
   room.botTimer = setTimeout(() => botTick(room), delay);
 }
 
-// Decides when the bot swings its sword. Better bots swing more often,
-// and extra often while your shield is still recharging.
+// Decides when the bot swings its sword or throws a punch. Better bots strike more often,
+// and extra often while your shield is still recharging. The bot's belt decides everything
+// about its punch (damage, speed, fire), exactly like for a real player.
 function botCombatTick(room) {
   if (!room.running) return;
   const bot = room.guest, human = room.host;
   const now = Date.now();
-  if (now >= bot.attackReadyAt) {
+  // At most one strike per tick, and the order is random so neither one always goes first.
+  const kinds = Math.random() < 0.5 ? ["sword", "punch"] : ["punch", "sword"];
+  for (const kind of kinds) {
+    if (now < bot[STRIKES[kind].readyKey]) continue;
     let chance = bot.aggro * 0.5; // this runs every 500 ms
+    if (kind === "punch") chance *= BOT_PUNCH_RATE;
     if (now < human.shieldReadyAt) chance *= 1 + 2 * bot.skill;
-    if (Math.random() < chance) doAttack(room, bot);
+    if (Math.random() < chance) {
+      doStrike(room, bot, kind);
+      break;
+    }
   }
   room.botCombatTimer = setTimeout(() => botCombatTick(room), 500);
 }
@@ -247,6 +256,7 @@ function startMatch(room) {
     send(room.guest, { t: "start", duration: MATCH_TIME });
     if (room.guest && room.guest.isBot) {
       room.guest.attackReadyAt = Date.now() + 8000; // no sword in the first seconds
+      room.guest.punchReadyAt = Date.now() + 8000;  // no punch either
       botTick(room);
       botCombatTick(room);
     }
