@@ -14,12 +14,7 @@ const SHIELD_COOLDOWN_MS = 1000;
 const TRAVEL_MS = 500;           // flight time of the sword (must match TRAVEL in combat.gd)
 const PERFECT_BEFORE_MS = 350;   // a shield counts if raised up to this long before the hit...
 const GRACE_MS = 150;            // ...or up to this long after it (covers lag)
-const DAMAGE = 500;
-// Which score gets the +500 when a hit lands.
-// "attacker": the attacker's counter goes up (shown as the victim's lost neurons).
-// "victim":   the victim's own counter goes up.
-// If the numbers move the wrong way in your game, just flip this one word.
-const HIT_TARGET = "attacker";
+const DAMAGE = 500;  // neurons the victim loses per hit. Their score can go below zero.
 
 const BELTS = ["white", "yellow", "orange", "green", "blue", "purple", "brown", "red", "black"];
 
@@ -140,9 +135,8 @@ function doAttack(room, attacker) {
     const blocked = s >= hitAt - PERFECT_BEFORE_MS && s <= hitAt + GRACE_MS;
     if (blocked && foe.isBot) foe.lastParryAt = Date.now();
     if (!blocked) {
-      const attackerKey = room.host === attacker ? "host" : "guest";
-      const victimKey = attackerKey === "host" ? "guest" : "host";
-      room.scores[HIT_TARGET === "attacker" ? attackerKey : victimKey] += DAMAGE;
+      const victimKey = room.host === foe ? "host" : "guest";
+      room.scores[victimKey] -= DAMAGE;   // no Math.max: it is allowed to go negative
       pushScores(room);
     }
     send(attacker, { t: "attack_result", by: "me", blocked });
