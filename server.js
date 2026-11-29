@@ -20,6 +20,15 @@ function cleanTier(t) {
   return Number.isInteger(t) ? Math.min(Math.max(t, 0), BELTS.length - 1) : 0;
 }
 
+// BOT: levels keyed by the selector's item ID. tier null = copy the player's tier.
+// Neurons per click = BASE_PER_CLICK + tier (yellow 13, green 15, black 20).
+const BOT_LEVELS = {
+  0: { tier: 1,    cps: 4 },  // Easy   (yellow)
+  1: { tier: 3,    cps: 6 },  // Normal (green)
+  2: { tier: 8,    cps: 8 },  // Hard   (black)
+  3: { tier: null, cps: 6 },  // Current level (your belt)
+};
+
 // Plain HTTP answer so the host (and you, in a browser) can check it's alive.
 const server = http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain" });
@@ -37,6 +46,7 @@ function cleanCode(c) {
 }
 function endRoom(room) {
   room.timers.forEach(clearTimeout);
+  clearTimeout(room.botTimer); // BOT
   room.timers = [];
   rooms.delete(room.code);
   for (const p of [room.host, room.guest]) if (p) p.room = null;
@@ -49,12 +59,23 @@ function leave(ws) {
   send(other, { t: "opponent_left" });
 }
 
+// BOT: the bot "clicks" on a timer with a little jitter, like a person would.
+function botTick(room) {
+  if (!room.running) return;
+  const bot = room.guest;
+  room.scores.guest += BASE_PER_CLICK + bot.tier;
+  send(room.host, { t: "score", mine: room.scores.host, theirs: room.scores.guest });
+  const delay = (1000 / bot.cps) * (0.7 + Math.random() * 0.6);
+  room.botTimer = setTimeout(() => botTick(room), delay);
+}
+
 function startMatch(room) {
   room.timers.push(setTimeout(() => {
     room.running = true;
     room.scores = { host: 0, guest: 0 };
     send(room.host, { t: "start", duration: MATCH_TIME });
     send(room.guest, { t: "start", duration: MATCH_TIME });
+    if (room.guest && room.guest.isBot) botTick(room); // BOT
 
     room.timers.push(setTimeout(() => {
       room.running = false;
@@ -103,6 +124,28 @@ wss.on("connection", (ws) => {
       // BELT: each player gets the OTHER player's belt
       send(room.host,  { t: "ready", code, opponent_belt: room.guest.belt });
       send(room.guest, { t: "ready", code, opponent_belt: room.host.belt });
+      startMatch(room);
+
+    // BOT: start a match against a server-side bot
+    } else if (msg.t === "bot") {
+      leave(ws);
+      ws.belt = cleanBelt(msg.belt);
+      ws.tier = cleanTier(msg.tier);
+
+      const level = BOT_LEVELS[Number(msg.difficulty)] || BOT_LEVELS[3];
+      const tier = level.tier ?? ws.tier;
+      // readyState 0 makes send() ignore the bot, so it never receives anything
+      const bot = { isBot: true, readyState: 0, belt: BELTS[tier], tier, cps: level.cps };
+
+      let code;
+      do { code = "BOT-" + Math.random().toString(36).slice(2, 6).toUpperCase(); }
+      while (rooms.has(code));
+
+      const room = { code, host: ws, guest: bot, running: false,
+                     scores: { host: 0, guest: 0 }, timers: [] };
+      rooms.set(code, room);
+      ws.room = room;
+      send(ws, { t: "ready", code, opponent_belt: bot.belt });
       startMatch(room);
 
     } else if (msg.t === "click") {
