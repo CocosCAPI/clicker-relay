@@ -12,8 +12,8 @@ const BASE_PER_CLICK = 12;   // must match "Neurons Per Click" in the scene
 const ATTACK_COOLDOWN_MS = 30000;
 const SHIELD_COOLDOWN_MS = 1000;
 const TRAVEL_MS = 500;           // flight time of the sword (must match TRAVEL in combat.gd)
-const PERFECT_BEFORE_MS = 350;   // a shield counts if raised up to this long before the hit...
-const GRACE_MS = 150;            // ...or up to this long after it (covers lag)
+const SHIELD_ACTIVE_MS = 600;    // how long a raised shield protects (must match SHIELD_TIME in combat.gd)
+const GRACE_MS = 150;            // covers lag: a shield that arrives slightly after the hit still counts
 const DAMAGE = 500;  // neurons the victim loses per hit. Their score can go below zero.
 
 const BELTS = ["white", "yellow", "orange", "green", "blue", "purple", "brown", "red", "black"];
@@ -132,7 +132,8 @@ function doAttack(room, attacker) {
   room.timers.push(setTimeout(() => {
     if (!room.running) return;
     const s = foe.shieldAt || 0;
-    const blocked = s >= hitAt - PERFECT_BEFORE_MS && s <= hitAt + GRACE_MS;
+    // The shield protects from the moment it is raised until SHIELD_ACTIVE_MS later.
+    const blocked = s > 0 && s >= hitAt - SHIELD_ACTIVE_MS && s <= hitAt + GRACE_MS;
     if (blocked && foe.isBot) foe.lastParryAt = Date.now();
     if (!blocked) {
       const victimKey = room.host === foe ? "host" : "guest";
