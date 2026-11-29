@@ -14,7 +14,12 @@ const SHIELD_COOLDOWN_MS = 1000;
 const TRAVEL_MS = 500;           // flight time of the sword (must match TRAVEL in combat.gd)
 const SHIELD_ACTIVE_MS = 600;    // how long a raised shield protects (must match SHIELD_TIME in combat.gd)
 const GRACE_MS = 450;            // late window: the sword lands on screen this long after TRAVEL_MS (must match GRACE in combat.gd)
-const DAMAGE = 500;  // neurons the victim loses per hit. Their score can go below zero.
+const DAMAGE = 500;  // neurons the victim loses per sword hit. Their score can go below zero.
+
+// ---------- punch settings ----------
+const PUNCH_COOLDOWN_MS = 10000;  // must match PUNCH_COOLDOWN in combat.gd (10 s)
+const PUNCH_BASE_DAMAGE = 200;    // white belt
+const PUNCH_PER_BELT = 100;       // extra damage for every belt (black belt = 200 + 8 * 100 = 1000)
 
 const BELTS = ["white", "yellow", "orange", "green", "blue", "purple", "brown", "red", "black"];
 
@@ -92,6 +97,7 @@ function setPlayer(ws, msg) {
 }
 function resetCombat(p) {
   p.attackReadyAt = 0;
+  p.punchReadyAt = 0;
   p.shieldReadyAt = 0;
   p.shieldAt = 0;
 }
@@ -116,35 +122,50 @@ function doShield(room, p) {
   send(opponentOf(room, p), { t: "shield", by: "them" });
 }
 
-function doAttack(room, attacker) {
+// Two kinds of strike. Both fly at the opponent and both can be blocked by a shield.
+const STRIKES = {
+  sword: { readyKey: "attackReadyAt", cooldown: ATTACK_COOLDOWN_MS,
+           startMsg: "attack", resultMsg: "attack_result",
+           damage: () => DAMAGE },
+  punch: { readyKey: "punchReadyAt", cooldown: PUNCH_COOLDOWN_MS,
+           startMsg: "punch", resultMsg: "punch_result",
+           damage: (a) => PUNCH_BASE_DAMAGE + PUNCH_PER_BELT * a.tier },
+};
+
+function doStrike(room, attacker, kind) {
+  const cfg = STRIKES[kind];
   const now = Date.now();
-  if (!room.running || now < attacker.attackReadyAt) return;
+  if (!room.running || now < attacker[cfg.readyKey]) return;
   const foe = opponentOf(room, attacker);
   if (!foe) return;
-  attacker.attackReadyAt = now + ATTACK_COOLDOWN_MS;
+  attacker[cfg.readyKey] = now + cfg.cooldown;
   const hitAt = now + TRAVEL_MS;
+  const damage = cfg.damage(attacker);
 
-  send(attacker, { t: "attack", by: "me", travel: TRAVEL_MS / 1000 });
-  send(foe, { t: "attack", by: "them", travel: TRAVEL_MS / 1000 });
+  send(attacker, { t: cfg.startMsg, by: "me", travel: TRAVEL_MS / 1000 });
+  send(foe, { t: cfg.startMsg, by: "them", travel: TRAVEL_MS / 1000 });
 
   if (foe.isBot) botReact(room, foe, hitAt);
 
   room.timers.push(setTimeout(() => {
     if (!room.running) return;
     const s = foe.shieldAt || 0;
-    console.log(`hit check: shield offset = ${s ? s - hitAt : "never raised"} ms (window: -${SHIELD_ACTIVE_MS} to +${GRACE_MS})`);
+    console.log(`${kind} check: shield offset = ${s ? s - hitAt : "never raised"} ms (window: -${SHIELD_ACTIVE_MS} to +${GRACE_MS})`);
     // The shield protects from the moment it is raised until SHIELD_ACTIVE_MS later.
     const blocked = s > 0 && s >= hitAt - SHIELD_ACTIVE_MS && s <= hitAt + GRACE_MS;
     if (blocked && foe.isBot) foe.lastParryAt = Date.now();
     if (!blocked) {
       const victimKey = room.host === foe ? "host" : "guest";
-      room.scores[victimKey] -= DAMAGE;   // no Math.max: it is allowed to go negative
+      room.scores[victimKey] -= damage;   // no Math.max: it is allowed to go negative
       pushScores(room);
     }
-    send(attacker, { t: "attack_result", by: "me", blocked });
-    send(foe, { t: "attack_result", by: "them", blocked });
+    send(attacker, { t: cfg.resultMsg, by: "me", blocked });
+    send(foe, { t: cfg.resultMsg, by: "them", blocked });
   }, TRAVEL_MS + GRACE_MS));
 }
+
+function doAttack(room, attacker) { doStrike(room, attacker, "sword"); }
+function doPunch(room, attacker) { doStrike(room, attacker, "punch"); }
 
 // ---------- bot behavior ----------
 
@@ -293,6 +314,9 @@ wss.on("connection", (ws) => {
 
       } else if (msg.t === "attack") {
         if (ws.room) doAttack(ws.room, ws);
+
+      } else if (msg.t === "punch") {
+        if (ws.room) doPunch(ws.room, ws);
 
       } else if (msg.t === "shield") {
         if (ws.room) doShield(ws.room, ws);
