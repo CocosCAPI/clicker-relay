@@ -1,209 +1,46 @@
-// Relay + accounts + bots: matches players by room code, runs the match, stores progress.
+// Relay + bots + combat. No accounts and no database: progress is saved on each player's device.
 const http = require("http");
 const crypto = require("crypto");
-const util = require("util");
 const { WebSocketServer } = require("ws");
-const { Pool } = require("pg");
 
 const PORT = process.env.PORT || 8080;
 const MATCH_TIME = 170;      // seconds of clicking
 const COUNTDOWN = 10;        // seconds between "ready" and the start
 const BASE_PER_CLICK = 12;   // must match "Neurons Per Click" in the scene
-const WIN_REWARD = 30;
 
-const scrypt = util.promisify(crypto.scrypt);
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: { rejectUnauthorized: false },
-});
+// ---------- combat settings ----------
+const ATTACK_COOLDOWN_MS = 30000;
+const SHIELD_COOLDOWN_MS = 1000;
+const TRAVEL_MS = 800;           // flight time of the sword (must match TRAVEL in combat.gd)
+const PERFECT_BEFORE_MS = 400;   // a shield counts if raised up to this long before the hit...
+const GRACE_MS = 150;            // ...or up to this long after it (covers lag)
+const DAMAGE = 500;
+// Which score gets the +500 when a hit lands.
+// "attacker": the attacker's counter goes up (shown as the victim's lost neurons).
+// "victim":   the victim's own counter goes up.
+// If the numbers move the wrong way in your game, just flip this one word.
+const HIT_TARGET = "attacker";
 
-const BELTS = [
-  { id: "white",  price: 0 },
-  { id: "yellow", price: 20 },
-  { id: "orange", price: 40 },
-  { id: "green",  price: 60 },
-  { id: "blue",   price: 80 },
-  { id: "purple", price: 100 },
-  { id: "brown",  price: 150 },
-  { id: "red",    price: 200 },
-  { id: "black",  price: 300 },
-];
-const beltIndex = (id) => BELTS.findIndex((b) => b.id === id);
-const tierOf = (owned) => Math.max(0, ...owned.map(beltIndex));
+const BELTS = ["white", "yellow", "orange", "green", "blue", "purple", "brown", "red", "black"];
 
 // Bot levels, keyed by the selector's item ID. tier null = copy the player's tier.
+//   cps    clicks per second
+//   block  chance to parry an incoming sword with good timing
+//   aggro  chance per second to attack once its sword is ready
+//   wobble how much its click speed drifts up and down (human-like)
+//   pause  chance per click to rest for a moment (human-like)
 const BOT_LEVELS = {
-  0: { tier: 1,    cps: 4 },  // Easy   (yellow)
-  1: { tier: 3,    cps: 6 },  // Normal (green)
-  2: { tier: 8,    cps: 8 },  // Hard   (black)
-  3: { tier: null, cps: 6 },  // Current level (your belt)
+  0: { tier: 1,    cps: 4, block: 0.15, aggro: 0.03, wobble: 0.10, pause: 0.01 },  // Easy   (yellow)
+  1: { tier: 3,    cps: 6, block: 0.40, aggro: 0.08, wobble: 0.15, pause: 0.02 },  // Normal (green)
+  2: { tier: 8,    cps: 8, block: 0.85, aggro: 0.25, wobble: 0.30, pause: 0.04 },  // Hard   (black, almost human)
+  3: { tier: null, cps: 6, block: 0.50, aggro: 0.10, wobble: 0.15, pause: 0.02 },  // Current level (your belt)
 };
 
-// ---------- database ----------
+// ---------- HTTP (just a health check) ----------
 
-async function initDb() {
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS users (
-      id SERIAL PRIMARY KEY,
-      name TEXT UNIQUE NOT NULL,
-      display_name TEXT NOT NULL,
-      salt TEXT NOT NULL,
-      pass_hash TEXT NOT NULL,
-      coins INTEGER NOT NULL DEFAULT 0,
-      owned TEXT[] NOT NULL DEFAULT '{white}',
-      equipped TEXT NOT NULL DEFAULT 'white',
-      created_at TIMESTAMPTZ DEFAULT now()
-    )`);
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS sessions (
-      token_hash TEXT PRIMARY KEY,
-      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      created_at TIMESTAMPTZ DEFAULT now()
-    )`);
-}
-
-const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
-const state = (u) => ({ name: u.display_name, coins: u.coins, owned: u.owned, equipped: u.equipped });
-
-async function hashPassword(pw, salt) {
-  return (await scrypt(pw, salt, 64)).toString("hex");
-}
-async function newSession(userId) {
-  const token = crypto.randomBytes(32).toString("hex");
-  await pool.query("INSERT INTO sessions (token_hash, user_id) VALUES ($1, $2)", [sha(token), userId]);
-  return token;
-}
-async function userByToken(token) {
-  if (typeof token !== "string" || token.length !== 64) return null;
-  const r = await pool.query(
-    "SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $1",
-    [sha(token)]
-  );
-  return r.rows[0] || null;
-}
-async function award(userId, amount) {
-  const r = await pool.query("UPDATE users SET coins = coins + $1 WHERE id = $2 RETURNING coins", [amount, userId]);
-  return r.rows[0] ? r.rows[0].coins : undefined;
-}
-
-// ---------- HTTP (accounts) ----------
-
-const attempts = new Map(); // ip -> { count, reset }
-function limited(req) {
-  const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
-  const now = Date.now();
-  const a = attempts.get(ip);
-  if (!a || now > a.reset) { attempts.set(ip, { count: 1, reset: now + 5 * 60 * 1000 }); return false; }
-  a.count++;
-  return a.count > 20;
-}
-
-function json(res, code, obj) {
-  res.writeHead(code, { "Content-Type": "application/json" });
-  res.end(JSON.stringify(obj));
-}
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    const bad = () => Object.assign(new Error("bad request"), { status: 400 });
-    let data = "";
-    req.on("data", (c) => {
-      data += c;
-      if (data.length > 4096) { reject(bad()); req.destroy(); }
-    });
-    req.on("end", () => { try { resolve(data ? JSON.parse(data) : {}); } catch { reject(bad()); } });
-    req.on("error", () => reject(bad()));
-  });
-}
-
-const server = http.createServer(async (req, res) => {
-  const url = req.url.split("?")[0];
-  try {
-    if (req.method === "GET" && url === "/") {
-      res.writeHead(200, { "Content-Type": "text/plain" });
-      return res.end("ok");
-    }
-
-    if (req.method === "POST" && (url === "/register" || url === "/login")) {
-      if (limited(req)) return json(res, 429, { error: "Too many attempts, wait a few minutes" });
-      const body = await readBody(req);
-      const name = String(body.name || "").trim();
-      const password = String(body.password || "");
-
-      if (url === "/register") {
-        if (!/^[A-Za-z0-9_]{3,16}$/.test(name))
-          return json(res, 400, { error: "Name: 3-16 letters, numbers or _" });
-        if (password.length < 6 || password.length > 64)
-          return json(res, 400, { error: "Password: 6-64 characters" });
-        const salt = crypto.randomBytes(16).toString("hex");
-        const hash = await hashPassword(password, salt);
-        try {
-          const r = await pool.query(
-            "INSERT INTO users (name, display_name, salt, pass_hash) VALUES ($1, $2, $3, $4) RETURNING *",
-            [name.toLowerCase(), name, salt, hash]
-          );
-          const token = await newSession(r.rows[0].id);
-          return json(res, 200, { ...state(r.rows[0]), token });
-        } catch (e) {
-          if (e.code === "23505") return json(res, 409, { error: "That name is taken" });
-          throw e;
-        }
-      }
-
-      // login
-      const r = await pool.query("SELECT * FROM users WHERE name = $1", [name.toLowerCase()]);
-      const u = r.rows[0];
-      const fail = () => json(res, 401, { error: "Wrong name or password" });
-      if (!u) return fail();
-      const given = Buffer.from(await hashPassword(password, u.salt), "hex");
-      const stored = Buffer.from(u.pass_hash, "hex");
-      if (given.length !== stored.length || !crypto.timingSafeEqual(given, stored)) return fail();
-      const token = await newSession(u.id);
-      return json(res, 200, { ...state(u), token });
-    }
-
-    // everything below needs a valid session
-    const token = String(req.headers.authorization || "").replace("Bearer ", "");
-    const user = await userByToken(token);
-    if (!user) return json(res, 401, { error: "Please log in again" });
-
-    if (req.method === "GET" && url === "/me") return json(res, 200, state(user));
-
-    if (req.method === "POST" && url === "/logout") {
-      await pool.query("DELETE FROM sessions WHERE token_hash = $1", [sha(token)]);
-      return json(res, 200, {});
-    }
-
-    if (req.method === "POST" && url === "/buy") {
-      const body = await readBody(req);
-      const i = beltIndex(body.id);
-      if (i === -1) return json(res, 400, { error: "Unknown belt" });
-      if (user.owned.includes(body.id)) return json(res, 400, { error: "Already owned" });
-      if (i > 0 && !user.owned.includes(BELTS[i - 1].id))
-        return json(res, 400, { error: "Unlock the previous belt first" });
-      const r = await pool.query(
-        `UPDATE users SET coins = coins - $1, owned = array_append(owned, $2)
-         WHERE id = $3 AND coins >= $1 AND NOT ($2 = ANY(owned)) RETURNING *`,
-        [BELTS[i].price, body.id, user.id]
-      );
-      if (!r.rows[0]) return json(res, 400, { error: "Not enough coins" });
-      return json(res, 200, state(r.rows[0]));
-    }
-
-    if (req.method === "POST" && url === "/equip") {
-      const body = await readBody(req);
-      const r = await pool.query(
-        "UPDATE users SET equipped = $1 WHERE id = $2 AND $1 = ANY(owned) RETURNING *",
-        [String(body.id), user.id]
-      );
-      if (!r.rows[0]) return json(res, 400, { error: "You don't own that belt" });
-      return json(res, 200, state(r.rows[0]));
-    }
-
-    json(res, 404, { error: "Not found" });
-  } catch (e) {
-    console.error(e);
-    json(res, e.status || 500, { error: e.status ? "Bad request" : "Server error" });
-  }
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { "Content-Type": "text/plain" });
+  res.end("ok");
 });
 
 // ---------- WebSocket (matches) ----------
@@ -220,6 +57,7 @@ function cleanCode(c) {
 function endRoom(room) {
   room.timers.forEach(clearTimeout);
   clearTimeout(room.botTimer);
+  clearTimeout(room.botCombatTimer);
   room.timers = [];
   rooms.delete(room.code);
   for (const p of [room.host, room.guest]) if (p) p.room = null;
@@ -231,56 +69,151 @@ function leave(ws) {
   endRoom(room);
   send(other, { t: "opponent_left" });
 }
-function setPlayer(ws, u) {
-  ws.userId = u.id;
-  ws.belt = u.equipped;          // from the account, not from the client
-  ws.tier = tierOf(u.owned);
+
+// The client sends its own belt and tier (they are saved on the player's device).
+function setPlayer(ws, msg) {
+  const tier = Math.max(0, Math.min(8, Math.floor(Number(msg.tier) || 0)));
+  ws.tier = tier;
+  ws.belt = BELTS.includes(msg.belt) ? msg.belt : BELTS[tier];
+  resetCombat(ws);
+}
+function resetCombat(p) {
+  p.attackReadyAt = 0;
+  p.shieldReadyAt = 0;
+  p.shieldAt = 0;
 }
 
-// The bot "clicks" on a timer with a little jitter, like a person would.
+function pushScores(room) {
+  send(room.host,  { t: "score", mine: room.scores.host,  theirs: room.scores.guest });
+  send(room.guest, { t: "score", mine: room.scores.guest, theirs: room.scores.host });
+}
+
+// ---------- combat ----------
+
+function opponentOf(room, p) {
+  return room.host === p ? room.guest : room.host;
+}
+
+function doShield(room, p) {
+  const now = Date.now();
+  if (!room.running || now < p.shieldReadyAt) return;
+  p.shieldReadyAt = now + SHIELD_COOLDOWN_MS;
+  p.shieldAt = now;
+  send(p, { t: "shield", by: "me" });
+  send(opponentOf(room, p), { t: "shield", by: "them" });
+}
+
+function doAttack(room, attacker) {
+  const now = Date.now();
+  if (!room.running || now < attacker.attackReadyAt) return;
+  const foe = opponentOf(room, attacker);
+  if (!foe) return;
+  attacker.attackReadyAt = now + ATTACK_COOLDOWN_MS;
+  const hitAt = now + TRAVEL_MS;
+
+  send(attacker, { t: "attack", by: "me", travel: TRAVEL_MS / 1000 });
+  send(foe, { t: "attack", by: "them", travel: TRAVEL_MS / 1000 });
+
+  if (foe.isBot) botReact(room, foe, hitAt);
+
+  room.timers.push(setTimeout(() => {
+    if (!room.running) return;
+    const s = foe.shieldAt || 0;
+    const blocked = s >= hitAt - PERFECT_BEFORE_MS && s <= hitAt + GRACE_MS;
+    if (!blocked) {
+      const attackerKey = room.host === attacker ? "host" : "guest";
+      const victimKey = attackerKey === "host" ? "guest" : "host";
+      room.scores[HIT_TARGET === "attacker" ? attackerKey : victimKey] += DAMAGE;
+      pushScores(room);
+    }
+    send(attacker, { t: "attack_result", by: "me", blocked });
+    send(foe, { t: "attack_result", by: "them", blocked });
+  }, TRAVEL_MS + GRACE_MS));
+}
+
+// ---------- bot behavior ----------
+
+// The bot "clicks" on a timer. Speed drifts and it rests now and then, like a person.
 function botTick(room) {
   if (!room.running) return;
   const bot = room.guest;
   room.scores.guest += BASE_PER_CLICK + bot.tier;
   send(room.host, { t: "score", mine: room.scores.host, theirs: room.scores.guest });
-  const delay = (1000 / bot.cps) * (0.7 + Math.random() * 0.6);
+  const drift = 1 + bot.wobble * Math.sin(Date.now() / 3000 + bot.phase);
+  let delay = (1000 / (bot.cps * drift)) * (0.7 + Math.random() * 0.6);
+  if (Math.random() < bot.pause) delay += 400 + Math.random() * 600;
   room.botTimer = setTimeout(() => botTick(room), delay);
 }
+
+// Decides when the bot swings its sword. Better bots swing more often,
+// and extra often while your shield is still recharging.
+function botCombatTick(room) {
+  if (!room.running) return;
+  const bot = room.guest, human = room.host;
+  const now = Date.now();
+  if (now >= bot.attackReadyAt) {
+    let chance = bot.aggro * 0.5; // this runs every 500 ms
+    if (now < human.shieldReadyAt) chance *= 2;
+    if (Math.random() < chance) doAttack(room, bot);
+  }
+  room.botCombatTimer = setTimeout(() => botCombatTick(room), 500);
+}
+
+// The bot sees your sword coming and tries to raise its shield.
+function botReact(room, bot, hitAt) {
+  let when = null;
+  if (Math.random() < bot.block) {
+    when = hitAt - (60 + Math.random() * 300);      // good timing: parries
+  } else if (Math.random() < 0.5) {
+    when = hitAt - (650 + Math.random() * 500);     // too early: a wasted shield
+  }
+  if (when === null) return;
+  room.timers.push(setTimeout(() => {
+    if (!room.running) return;
+    const now = Date.now();
+    if (now < bot.shieldReadyAt) return;
+    bot.shieldReadyAt = now + SHIELD_COOLDOWN_MS;
+    bot.shieldAt = now;
+    send(room.host, { t: "shield", by: "them" });
+  }, Math.max(0, when - Date.now())));
+}
+
+// ---------- match flow ----------
 
 function startMatch(room) {
   room.timers.push(setTimeout(() => {
     room.running = true;
     room.scores = { host: 0, guest: 0 };
+    resetCombat(room.host);
+    resetCombat(room.guest);
     send(room.host, { t: "start", duration: MATCH_TIME });
     send(room.guest, { t: "start", duration: MATCH_TIME });
-    if (room.guest && room.guest.isBot) botTick(room);
+    if (room.guest && room.guest.isBot) {
+      room.guest.attackReadyAt = Date.now() + 8000; // no sword in the first seconds
+      botTick(room);
+      botCombatTick(room);
+    }
 
-    room.timers.push(setTimeout(async () => {
+    room.timers.push(setTimeout(() => {
       room.running = false;
       const h = room.scores.host, g = room.scores.guest;
       const host = room.host, guest = room.guest;
-      const winner = h > g ? host : g > h ? guest : null;
       endRoom(room);
-
-      let coins;
-      if (winner && winner.userId) {   // the bot has no userId, so it never gets paid
-        try { coins = await award(winner.userId, WIN_REWARD); } catch (e) { console.error(e); }
-      }
-      send(host,  { t: "end", won: h > g, draw: h === g, coins: winner === host ? coins : undefined });
-      send(guest, { t: "end", won: g > h, draw: h === g, coins: winner === guest ? coins : undefined });
+      send(host,  { t: "end", won: h > g, draw: h === g });
+      send(guest, { t: "end", won: g > h, draw: h === g });
     }, MATCH_TIME * 1000));
   }, COUNTDOWN * 1000));
 }
 
 wss.on("connection", (ws) => {
   ws.room = null;
-  ws.userId = null;
   ws.belt = "white";
   ws.tier = 0;
+  resetCombat(ws);
   ws.isAlive = true;
   ws.on("pong", () => { ws.isAlive = true; });
 
-  ws.on("message", async (raw) => {
+  ws.on("message", (raw) => {
     try {
       let msg;
       try { msg = JSON.parse(raw.toString()); } catch { return; }
@@ -288,12 +221,9 @@ wss.on("connection", (ws) => {
       if (msg.t === "host") {
         const code = cleanCode(msg.code);
         if (!code) return send(ws, { t: "error", msg: "Enter a code first" });
-        const u = await userByToken(msg.token);
-        if (!u) return send(ws, { t: "error", msg: "Please log in again" });
-        if (ws.readyState !== 1) return;
         leave(ws);
         if (rooms.has(code)) return send(ws, { t: "error", msg: "That room already exists" });
-        setPlayer(ws, u);
+        setPlayer(ws, msg);
         const room = { code, host: ws, guest: null, running: false,
                        scores: { host: 0, guest: 0 }, timers: [] };
         rooms.set(code, room);
@@ -302,16 +232,11 @@ wss.on("connection", (ws) => {
 
       } else if (msg.t === "join") {
         const code = cleanCode(msg.code);
-        const u = await userByToken(msg.token);
-        if (!u) return send(ws, { t: "error", msg: "Please log in again" });
-        if (ws.readyState !== 1) return;
         leave(ws);
         const room = rooms.get(code);
         if (!room) return send(ws, { t: "error", msg: "Room doesn't exist" });
         if (room.guest) return send(ws, { t: "error", msg: "Room is full" });
-        if (room.host.userId === u.id)
-          return send(ws, { t: "error", msg: "You can't play against yourself" });
-        setPlayer(ws, u);
+        setPlayer(ws, msg);
         room.guest = ws;
         ws.room = room;
         send(room.host,  { t: "ready", code, opponent_belt: room.guest.belt });
@@ -319,17 +244,16 @@ wss.on("connection", (ws) => {
         startMatch(room);
 
       } else if (msg.t === "bot") {
-        const u = await userByToken(msg.token);
-        if (!u) return send(ws, { t: "error", msg: "Please log in again" });
-        if (ws.readyState !== 1) return;
         leave(ws);
-
+        setPlayer(ws, msg);
         const level = BOT_LEVELS[Number(msg.difficulty)] || BOT_LEVELS[3];
-        setPlayer(ws, u);
         const tier = level.tier ?? ws.tier;
         // readyState 0 makes send() ignore the bot, so it never receives anything
-        const bot = { isBot: true, readyState: 0, userId: null,
-                      belt: BELTS[tier].id, tier, cps: level.cps };
+        const bot = { isBot: true, readyState: 0, belt: BELTS[tier], tier,
+                      cps: level.cps, block: level.block, aggro: level.aggro,
+                      wobble: level.wobble, pause: level.pause,
+                      phase: Math.random() * 6.28 };
+        resetCombat(bot);
 
         let code;
         do { code = "BOT-" + crypto.randomBytes(3).toString("hex").toUpperCase(); }
@@ -346,8 +270,13 @@ wss.on("connection", (ws) => {
         const room = ws.room;
         if (!room || !room.running) return;
         room.scores[room.host === ws ? "host" : "guest"] += BASE_PER_CLICK + ws.tier;
-        send(room.host,  { t: "score", mine: room.scores.host,  theirs: room.scores.guest });
-        send(room.guest, { t: "score", mine: room.scores.guest, theirs: room.scores.host });
+        pushScores(room);
+
+      } else if (msg.t === "attack") {
+        if (ws.room) doAttack(ws.room, ws);
+
+      } else if (msg.t === "shield") {
+        if (ws.room) doShield(ws.room, ws);
       }
     } catch (e) {
       console.error(e);
@@ -364,10 +293,6 @@ setInterval(() => {
     ws.isAlive = false;
     ws.ping();
   });
-  const now = Date.now();
-  for (const [ip, a] of attempts) if (now > a.reset) attempts.delete(ip);
 }, 25000);
 
-initDb()
-  .then(() => server.listen(PORT, () => console.log("Relay listening on port " + PORT)))
-  .catch((e) => { console.error("DB init failed", e); process.exit(1); });
+server.listen(PORT, () => console.log("Relay listening on port " + PORT));
