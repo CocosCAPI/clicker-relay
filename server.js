@@ -20,6 +20,7 @@ const DAMAGE = 500;  // neurons the victim loses per sword hit. Their score can 
 const PUNCH_COOLDOWN_MS = 10000;  // must match PUNCH_COOLDOWN in combat.gd (10 s)
 const PUNCH_BASE_DAMAGE = 200;    // white belt
 const PUNCH_PER_BELT = 100;       // extra damage for every belt (black belt = 200 + 8 * 100 = 1000)
+const PUNCH_SPEED_PER_BELT = 0.15; // the punch is 15% faster with every belt (black = 2.2x). Must match combat.gd
 
 const BELTS = ["white", "yellow", "orange", "green", "blue", "purple", "brown", "red", "black"];
 
@@ -123,13 +124,24 @@ function doShield(room, p) {
 }
 
 // Two kinds of strike. Both fly at the opponent and both can be blocked by a shield.
+//   travelMs  how long the strike flies before it lands
+//   graceMs   how long after landing a shield still counts
+// The punch gets faster with every belt, so higher belts leave less time to react.
+function punchSpeed(tier) { return 1 + PUNCH_SPEED_PER_BELT * tier; }
+
 const STRIKES = {
   sword: { readyKey: "attackReadyAt", cooldown: ATTACK_COOLDOWN_MS,
            startMsg: "attack", resultMsg: "attack_result",
-           damage: () => DAMAGE },
+           damage: () => DAMAGE,
+           travelMs: () => TRAVEL_MS,
+           graceMs: () => GRACE_MS,
+           extra: () => ({}) },
   punch: { readyKey: "punchReadyAt", cooldown: PUNCH_COOLDOWN_MS,
            startMsg: "punch", resultMsg: "punch_result",
-           damage: (a) => PUNCH_BASE_DAMAGE + PUNCH_PER_BELT * a.tier },
+           damage: (a) => PUNCH_BASE_DAMAGE + PUNCH_PER_BELT * a.tier,
+           travelMs: (a) => TRAVEL_MS / punchSpeed(a.tier),
+           graceMs: (a) => GRACE_MS / punchSpeed(a.tier),
+           extra: (a) => ({ tier: a.tier }) },   // the clients use the tier for speed and the fire effect
 };
 
 function doStrike(room, attacker, kind) {
@@ -139,20 +151,23 @@ function doStrike(room, attacker, kind) {
   const foe = opponentOf(room, attacker);
   if (!foe) return;
   attacker[cfg.readyKey] = now + cfg.cooldown;
-  const hitAt = now + TRAVEL_MS;
+  const travelMs = cfg.travelMs(attacker);
+  const graceMs = cfg.graceMs(attacker);
+  const hitAt = now + travelMs;
   const damage = cfg.damage(attacker);
+  const extra = cfg.extra(attacker);
 
-  send(attacker, { t: cfg.startMsg, by: "me", travel: TRAVEL_MS / 1000 });
-  send(foe, { t: cfg.startMsg, by: "them", travel: TRAVEL_MS / 1000 });
+  send(attacker, { t: cfg.startMsg, by: "me", travel: travelMs / 1000, ...extra });
+  send(foe, { t: cfg.startMsg, by: "them", travel: travelMs / 1000, ...extra });
 
   if (foe.isBot) botReact(room, foe, hitAt);
 
   room.timers.push(setTimeout(() => {
     if (!room.running) return;
     const s = foe.shieldAt || 0;
-    console.log(`${kind} check: shield offset = ${s ? s - hitAt : "never raised"} ms (window: -${SHIELD_ACTIVE_MS} to +${GRACE_MS})`);
+    console.log(`${kind} check: shield offset = ${s ? Math.round(s - hitAt) : "never raised"} ms (window: -${SHIELD_ACTIVE_MS} to +${Math.round(graceMs)})`);
     // The shield protects from the moment it is raised until SHIELD_ACTIVE_MS later.
-    const blocked = s > 0 && s >= hitAt - SHIELD_ACTIVE_MS && s <= hitAt + GRACE_MS;
+    const blocked = s > 0 && s >= hitAt - SHIELD_ACTIVE_MS && s <= hitAt + graceMs;
     if (blocked && foe.isBot) foe.lastParryAt = Date.now();
     if (!blocked) {
       const victimKey = room.host === foe ? "host" : "guest";
@@ -161,7 +176,7 @@ function doStrike(room, attacker, kind) {
     }
     send(attacker, { t: cfg.resultMsg, by: "me", blocked });
     send(foe, { t: cfg.resultMsg, by: "them", blocked });
-  }, TRAVEL_MS + GRACE_MS));
+  }, travelMs + graceMs));
 }
 
 function doAttack(room, attacker) { doStrike(room, attacker, "sword"); }
